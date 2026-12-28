@@ -1,11 +1,9 @@
 -- =============================================================================
 -- Mnemos Initial Schema Migration
--- PostgreSQL + pgvector + Full-Text Search + Row-Level Security (RLS)
+-- PostgreSQL + pgvector (extensions schema) + Full-Text Search + Hardened RLS
 -- =============================================================================
 
-create extension if not exists "uuid-ossp";
-create extension if not exists "pgcrypto";
-create extension if not exists "vector";
+create extension if not exists "vector" with schema extensions;
 
 -- 1. PROFILES
 create table if not exists public.profiles (
@@ -75,7 +73,10 @@ create table if not exists public.conversation_documents (
     primary key (conversation_id, document_id)
 );
 
--- 5. DOCUMENT CHUNKS (pgvector + FTS lexical search)
+create index if not exists idx_conversation_documents_document
+    on public.conversation_documents(document_id);
+
+-- 5. DOCUMENT CHUNKS (pgvector HNSW + FTS GIN)
 create table if not exists public.document_chunks (
     id uuid primary key default gen_random_uuid(),
     document_id uuid not null references public.documents(id) on delete cascade,
@@ -86,7 +87,7 @@ create table if not exists public.document_chunks (
     section text,
     chunk_index integer not null,
     token_count integer not null default 0,
-    embedding vector(768),
+    embedding extensions.vector(768),
     fts tsvector generated always as (
         to_tsvector('english', coalesce(contextual_content, '') || ' ' || coalesce(content, ''))
     ) stored,
@@ -100,7 +101,7 @@ create index if not exists idx_chunks_user
 create index if not exists idx_chunks_fts
     on public.document_chunks using gin(fts);
 create index if not exists idx_chunks_embedding_hnsw
-    on public.document_chunks using hnsw (embedding vector_cosine_ops);
+    on public.document_chunks using hnsw (embedding extensions.vector_cosine_ops);
 
 -- 6. KNOWLEDGE GRAPH NODES
 create table if not exists public.graph_nodes (
@@ -120,7 +121,7 @@ create table if not exists public.graph_nodes (
     confidence double precision not null default 0.9,
     position_x double precision,
     position_y double precision,
-    embedding vector(768),
+    embedding extensions.vector(768),
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now()
 );
@@ -129,8 +130,10 @@ create index if not exists idx_graph_nodes_user
     on public.graph_nodes(user_id);
 create index if not exists idx_graph_nodes_conversation
     on public.graph_nodes(conversation_id);
+create index if not exists idx_graph_nodes_document
+    on public.graph_nodes(document_id);
 create index if not exists idx_graph_nodes_embedding_hnsw
-    on public.graph_nodes using hnsw (embedding vector_cosine_ops);
+    on public.graph_nodes using hnsw (embedding extensions.vector_cosine_ops);
 
 -- 7. KNOWLEDGE GRAPH EDGES
 create table if not exists public.graph_edges (
@@ -156,6 +159,12 @@ create table if not exists public.graph_edges (
 
 create index if not exists idx_graph_edges_user
     on public.graph_edges(user_id);
+create index if not exists idx_graph_edges_conversation
+    on public.graph_edges(conversation_id);
+create index if not exists idx_graph_edges_source
+    on public.graph_edges(source_node_id);
+create index if not exists idx_graph_edges_target
+    on public.graph_edges(target_node_id);
 
 -- 8. NODE EVIDENCE
 create table if not exists public.node_evidence (
@@ -173,6 +182,10 @@ create table if not exists public.node_evidence (
 
 create index if not exists idx_node_evidence_node
     on public.node_evidence(node_id);
+create index if not exists idx_node_evidence_chunk
+    on public.node_evidence(chunk_id);
+create index if not exists idx_node_evidence_message
+    on public.node_evidence(message_id);
 
 -- 9. MEMORIES
 create table if not exists public.memories (
@@ -183,15 +196,17 @@ create table if not exists public.memories (
         memory_type in ('conversation', 'preference', 'insight', 'question', 'interest')
     ),
     content text not null,
-    embedding vector(768),
+    embedding extensions.vector(768),
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now()
 );
 
 create index if not exists idx_memories_user
     on public.memories(user_id, memory_type);
+create index if not exists idx_memories_conversation
+    on public.memories(conversation_id);
 create index if not exists idx_memories_embedding_hnsw
-    on public.memories using hnsw (embedding vector_cosine_ops);
+    on public.memories using hnsw (embedding extensions.vector_cosine_ops);
 
 -- 10. RETRIEVAL LOGS
 create table if not exists public.retrieval_logs (
@@ -206,7 +221,12 @@ create table if not exists public.retrieval_logs (
     created_at timestamptz not null default now()
 );
 
--- 11. ROW LEVEL SECURITY
+create index if not exists idx_retrieval_logs_user
+    on public.retrieval_logs(user_id, created_at desc);
+create index if not exists idx_retrieval_logs_conversation
+    on public.retrieval_logs(conversation_id);
+
+-- 11. ROW LEVEL SECURITY (TO authenticated + initPlan + WITH CHECK)
 alter table public.profiles enable row level security;
 alter table public.conversations enable row level security;
 alter table public.messages enable row level security;
@@ -220,45 +240,97 @@ alter table public.memories enable row level security;
 alter table public.retrieval_logs enable row level security;
 
 create policy "Users manage own profile" on public.profiles
-    for all using (auth.uid() = id);
+    for all to authenticated
+    using ((select auth.uid()) = id)
+    with check ((select auth.uid()) = id);
+
 create policy "Users manage own conversations" on public.conversations
-    for all using (auth.uid() = user_id);
+    for all to authenticated
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
+
 create policy "Users manage own messages" on public.messages
-    for all using (
+    for all to authenticated
+    using (
         exists (
             select 1 from public.conversations c
-            where c.id = messages.conversation_id and c.user_id = auth.uid()
+            where c.id = messages.conversation_id and c.user_id = (select auth.uid())
+        )
+    )
+    with check (
+        exists (
+            select 1 from public.conversations c
+            where c.id = messages.conversation_id and c.user_id = (select auth.uid())
         )
     );
+
 create policy "Users manage own documents" on public.documents
-    for all using (auth.uid() = user_id);
+    for all to authenticated
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
+
 create policy "Users manage own conversation_documents" on public.conversation_documents
-    for all using (
+    for all to authenticated
+    using (
         exists (
             select 1 from public.conversations c
-            where c.id = conversation_documents.conversation_id and c.user_id = auth.uid()
+            where c.id = conversation_documents.conversation_id and c.user_id = (select auth.uid())
+        )
+    )
+    with check (
+        exists (
+            select 1 from public.conversations c
+            where c.id = conversation_documents.conversation_id and c.user_id = (select auth.uid())
         )
     );
+
 create policy "Users manage own document_chunks" on public.document_chunks
-    for all using (auth.uid() = user_id);
+    for all to authenticated
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
+
 create policy "Users manage own graph_nodes" on public.graph_nodes
-    for all using (auth.uid() = user_id);
+    for all to authenticated
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
+
 create policy "Users manage own graph_edges" on public.graph_edges
-    for all using (auth.uid() = user_id);
+    for all to authenticated
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
+
 create policy "Users manage own node_evidence" on public.node_evidence
-    for all using (
+    for all to authenticated
+    using (
         exists (
             select 1 from public.graph_nodes n
-            where n.id = node_evidence.node_id and n.user_id = auth.uid()
+            where n.id = node_evidence.node_id and n.user_id = (select auth.uid())
+        )
+    )
+    with check (
+        exists (
+            select 1 from public.graph_nodes n
+            where n.id = node_evidence.node_id and n.user_id = (select auth.uid())
         )
     );
-create policy "Users manage own memories" on public.memories
-    for all using (auth.uid() = user_id);
-create policy "Users manage own retrieval_logs" on public.retrieval_logs
-    for all using (auth.uid() = user_id);
 
+create policy "Users manage own memories" on public.memories
+    for all to authenticated
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
+
+create policy "Users manage own retrieval_logs" on public.retrieval_logs
+    for all to authenticated
+    using ((select auth.uid()) = user_id)
+    with check ((select auth.uid()) = user_id);
+
+-- 12. AUTH USER -> PROFILE TRIGGER (hardened search_path & execute privileges)
 create or replace function public.handle_new_user()
-returns trigger as $$
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
 begin
     insert into public.profiles (id, email, display_name)
     values (
@@ -269,9 +341,48 @@ begin
     on conflict (id) do nothing;
     return new;
 end;
-$$ language plpgsql security definer;
+$$;
+
+revoke all on function public.handle_new_user() from public;
 
 drop trigger if exists on_auth_user_created on auth.users;
 create trigger on_auth_user_created
     after insert on auth.users
     for each row execute procedure public.handle_new_user();
+
+-- 13. PRIVATE STORAGE BUCKET FOR UPLOADED DOCUMENTS
+insert into storage.buckets (id, name, public, file_size_limit)
+values ('mnemos-documents', 'mnemos-documents', false, 26214400)
+on conflict (id) do nothing;
+
+create policy "Users read own mnemos documents" on storage.objects
+    for select to authenticated
+    using (
+        bucket_id = 'mnemos-documents'
+        and (storage.foldername(name))[1] = (select auth.uid())::text
+    );
+
+create policy "Users upload own mnemos documents" on storage.objects
+    for insert to authenticated
+    with check (
+        bucket_id = 'mnemos-documents'
+        and (storage.foldername(name))[1] = (select auth.uid())::text
+    );
+
+create policy "Users update own mnemos documents" on storage.objects
+    for update to authenticated
+    using (
+        bucket_id = 'mnemos-documents'
+        and (storage.foldername(name))[1] = (select auth.uid())::text
+    )
+    with check (
+        bucket_id = 'mnemos-documents'
+        and (storage.foldername(name))[1] = (select auth.uid())::text
+    );
+
+create policy "Users delete own mnemos documents" on storage.objects
+    for delete to authenticated
+    using (
+        bucket_id = 'mnemos-documents'
+        and (storage.foldername(name))[1] = (select auth.uid())::text
+    );

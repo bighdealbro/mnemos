@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from typing import Optional
 
 import jwt
@@ -17,6 +18,11 @@ class AuthUser:
     display_name: str
 
 
+@lru_cache(maxsize=4)
+def _get_jwks_client(jwks_url: str) -> jwt.PyJWKClient:
+    return jwt.PyJWKClient(jwks_url, cache_keys=True)
+
+
 def create_dev_token(user_id: str, email: str, display_name: str = "") -> str:
     payload = {
         "sub": user_id,
@@ -31,8 +37,10 @@ def create_dev_token(user_id: str, email: str, display_name: str = "") -> str:
 
 def verify_bearer_token(token: str, settings: Settings) -> AuthUser:
     """
-    Verify Supabase JWT (HS256 via SUPABASE_JWT_SECRET or JWKS if configured),
-    falling back to local dev JWT only when ALLOW_DEV_AUTH is enabled.
+    Verify Supabase JWT using:
+      1. Supabase JWKS endpoint (ES256 / RS256 asymmetric keys — Supabase standard)
+      2. Supabase legacy HS256 JWT secret (when configured)
+      3. Local dev JWT (only when ALLOW_DEV_AUTH=true)
     """
     if not token:
         raise HTTPException(
@@ -40,7 +48,30 @@ def verify_bearer_token(token: str, settings: Settings) -> AuthUser:
             detail="Missing bearer token.",
         )
 
-    # 1. Try Supabase JWT verification when configured
+    # 1. Supabase JWKS (preferred for asymmetric ES256/RS256 tokens)
+    jwks_url = settings.resolved_jwks_url
+    if jwks_url:
+        try:
+            header = jwt.get_unverified_header(token)
+            alg = header.get("alg", "")
+            if alg in {"ES256", "RS256"}:
+                jwks_client = _get_jwks_client(jwks_url)
+                signing_key = jwks_client.get_signing_key_from_jwt(token)
+                payload = jwt.decode(
+                    token,
+                    signing_key.key,
+                    algorithms=["ES256", "RS256"],
+                    options={"verify_aud": False},
+                )
+                return _extract_auth_user(payload)
+        except Exception:
+            if not settings.allow_dev_auth and not settings.supabase_jwt_secret:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid or expired Supabase token.",
+                )
+
+    # 2. Supabase legacy HS256 JWT secret (if configured)
     if settings.supabase_jwt_secret:
         try:
             payload = jwt.decode(
@@ -55,26 +86,6 @@ def verify_bearer_token(token: str, settings: Settings) -> AuthUser:
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
                     detail="Invalid or expired authentication token.",
-                )
-
-    # 2. Try Supabase JWKS (ES256 / RS256 asymmetric keys) if SUPABASE_URL is set
-    if settings.supabase_url and not settings.supabase_jwt_secret:
-        try:
-            jwks_url = f"{settings.supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json"
-            jwks_client = jwt.PyJWKClient(jwks_url)
-            signing_key = jwks_client.get_signing_key_from_jwt(token)
-            payload = jwt.decode(
-                token,
-                signing_key.key,
-                algorithms=["RS256", "ES256"],
-                options={"verify_aud": False},
-            )
-            return _extract_auth_user(payload)
-        except Exception:
-            if not settings.allow_dev_auth:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="Invalid or expired Supabase token.",
                 )
 
     # 3. Local dev auth token (only permitted when allow_dev_auth=True)

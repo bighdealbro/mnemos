@@ -13,7 +13,7 @@ from app.repositories.conversation_repository import ConversationRepository
 from app.schemas.chat import ChatRequest, RetrievalSearchRequest, RetrievalSearchResponse
 from app.services.graph_service import GraphService
 from app.services.llm_service import LLMService
-from app.services.memory_service import MemoryService
+from app.services.rag_graph import build_rag_context_graph
 from app.services.retrieval_service import RetrievalService
 from app.workers.tasks import run_memory_consolidation_task
 
@@ -46,7 +46,7 @@ def chat_in_conversation(
     current_user: Profile = Depends(get_current_user),
 ):
     """
-    Hybrid RAG + Multi-Layer Memory + Knowledge Graph chat endpoint.
+    LangGraph-orchestrated Hybrid RAG + Multi-Layer Memory + Knowledge Graph chat endpoint.
     Streams Server-Sent Events (SSE) with events:
       - `citations`: retrieved supporting passages
       - `token`: incremental answer chunks
@@ -59,21 +59,17 @@ def chat_in_conversation(
     if conv is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Conversation not found.")
 
-    # Auto-title new conversations from the first user prompt
     existing_msgs = conv_repo.list_messages(conversation_id)
     if not existing_msgs and conv.title in ("Untitled conversation", "New conversation"):
         conv_repo.update(conv, title=payload.message.strip()[:72])
 
-    # Persist user message
     conv_repo.add_message(conversation_id=conversation_id, role="user", content=payload.message.strip())
 
-    # Assemble recent history (short-term memory)
     history = [
         {"role": m.role, "content": m.content}
         for m in existing_msgs[-settings.conversation_history_window :]
     ]
 
-    # Determine document scope: explicit request -> conversation attached -> all user documents
     attached_doc_ids = conv_repo.get_attached_document_ids(conversation_id)
     scope_doc_ids = payload.document_ids if payload.document_ids else (attached_doc_ids or None)
 
@@ -83,42 +79,28 @@ def chat_in_conversation(
         else ("hybrid_contextual" if payload.use_contextual else "hybrid")
     )
 
-    retrieval_service = RetrievalService(db=db, settings=settings)
-    retrieval = retrieval_service.search(
-        user_id=current_user.id,
-        query=payload.message,
-        document_ids=scope_doc_ids,
-        conversation_id=conversation_id,
-        recent_messages=history,
-        conversation_summary=conv.summary,
-        strategy=strategy,
+    # Execute LangGraph context-assembly workflow (traced automatically in LangSmith)
+    rag_graph = build_rag_context_graph(db=db, settings=settings)
+    ctx_state = rag_graph.invoke(
+        {
+            "user_id": current_user.id,
+            "conversation_id": conversation_id,
+            "query": payload.message,
+            "document_ids": scope_doc_ids,
+            "history": history,
+            "summary": conv.summary,
+            "strategy": strategy,
+        }
     )
 
-    memory_service = MemoryService(db=db, settings=settings)
-    relevant_memories = memory_service.retrieve_relevant_memories(
-        user_id=current_user.id, query=retrieval.rewritten_query, top_k=5
-    )
-    memory_strings = [f"[{m.memory_type}] {m.content}" for m in relevant_memories]
+    passages = ctx_state.get("passages", [])
+    citations = ctx_state.get("citations", [])
+    latency_ms = ctx_state.get("latency_ms", 0.0)
+    rewritten_query = ctx_state.get("rewritten_query", payload.message)
+    memory_strings = ctx_state.get("memory_strings", [])
+    graph_strings = ctx_state.get("graph_strings", [])
 
     graph_service = GraphService(db=db, settings=settings)
-    relevant_nodes = graph_service.find_relevant_nodes(
-        user_id=current_user.id, query=retrieval.rewritten_query, top_k=6
-    )
-    graph_strings = [f"{n.label} ({n.node_type}): {n.description}" for n in relevant_nodes]
-
-    citations: List[dict] = [
-        {
-            "chunk_id": p.chunk_id,
-            "document_id": p.document_id,
-            "document_title": p.document_title,
-            "page_number": p.page_number,
-            "section": p.section,
-            "excerpt": p.content[:280],
-            "score": p.score,
-        }
-        for p in retrieval.passages
-    ]
-
     llm_service = LLMService(settings=settings)
 
     def _finalize_turn(full_answer: str):
@@ -129,8 +111,8 @@ def chat_in_conversation(
             citations=citations,
             metadata_json={
                 "strategy": strategy,
-                "rewritten_query": retrieval.rewritten_query,
-                "latency_ms": retrieval.latency_ms,
+                "rewritten_query": rewritten_query,
+                "latency_ms": latency_ms,
                 "memories_used": len(memory_strings),
             },
         )
@@ -139,7 +121,7 @@ def chat_in_conversation(
             conversation_id=conversation_id,
             query=payload.message,
             answer=full_answer,
-            passages=retrieval.passages,
+            passages=passages,
             message_id=assistant_msg.id,
         )
         updated_history = history + [
@@ -158,7 +140,7 @@ def chat_in_conversation(
         chunks = list(
             llm_service.stream_grounded_answer(
                 query=payload.message,
-                passages=retrieval.passages,
+                passages=passages,
                 history=history,
                 summary=conv.summary,
                 memories=memory_strings,
@@ -173,15 +155,15 @@ def chat_in_conversation(
             "content": full_answer,
             "citations": citations,
             "proposals": proposals,
-            "latency_ms": retrieval.latency_ms,
+            "latency_ms": latency_ms,
         }
 
     def event_stream():
-        yield f"event: citations\ndata: {json.dumps({'citations': citations, 'latency_ms': retrieval.latency_ms})}\n\n"
+        yield f"event: citations\ndata: {json.dumps({'citations': citations, 'latency_ms': latency_ms})}\n\n"
         collected: List[str] = []
         for token in llm_service.stream_grounded_answer(
             query=payload.message,
-            passages=retrieval.passages,
+            passages=passages,
             history=history,
             summary=conv.summary,
             memories=memory_strings,

@@ -2,6 +2,7 @@ import time
 from typing import Dict, List, Optional, Tuple
 
 from rank_bm25 import BM25Okapi
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import Settings, get_settings
@@ -19,12 +20,10 @@ RRF_K = 60
 class RetrievalService:
     """
     Hybrid Retrieval Engine supporting:
-    - BM25 lexical search (exact phrases, names, historical/philosophical terms)
-    - Vector semantic search (conceptual similarity)
-    - Reciprocal Rank Fusion (RRF)
-    - Contextualized chunks toggle
-    - Optional reranking
-    - Latency and retrieval logging for observability
+    - Native PostgreSQL pgvector HNSW cosine similarity + PostgreSQL FTS GIN search
+      when connected to Supabase Postgres
+    - Deterministic Python BM25Okapi + cosine similarity fallback on SQLite
+    - Reciprocal Rank Fusion (RRF), contextualized chunks, optional reranking, and logging
     """
 
     def __init__(
@@ -39,6 +38,10 @@ class RetrievalService:
         self.doc_repo = DocumentRepository(db)
         self.embedding_service = embedding_service or EmbeddingService(self.settings)
         self.llm_service = llm_service or LLMService(self.settings)
+
+    def _is_postgres_session(self) -> bool:
+        bind = self.db.get_bind()
+        return bind is not None and bind.dialect.name == "postgresql"
 
     def search(
         self,
@@ -61,18 +64,6 @@ class RetrievalService:
             summary=conversation_summary,
         )
 
-        chunks = self.doc_repo.list_chunks_for_user(user_id=user_id, document_ids=document_ids)
-        if not chunks:
-            elapsed = round((time.perf_counter() - start) * 1000, 2)
-            return RetrievalSearchResponse(
-                query=query,
-                rewritten_query=rewritten,
-                strategy=strategy,
-                latency_ms=elapsed,
-                passages=[],
-            )
-
-        doc_titles = self._load_doc_titles(user_id, {c.document_id for c in chunks})
         use_contextual = strategy in {"hybrid_contextual", "hybrid_contextual_rerank"}
         use_rerank = strategy == "hybrid_contextual_rerank"
 
@@ -80,36 +71,94 @@ class RetrievalService:
         vector_scores: Dict[str, float] = {}
         bm25_rank: Dict[str, int] = {}
         vector_rank: Dict[str, int] = {}
+        chunk_map: Dict[str, DocumentChunk] = {}
 
-        if strategy in {"bm25", "hybrid", "hybrid_contextual", "hybrid_contextual_rerank"}:
-            bm25_ranked = self._bm25_search(rewritten, chunks, use_contextual=use_contextual)
-            for rank, (chunk_id, score) in enumerate(
-                bm25_ranked[: self.settings.bm25_candidates], start=1
-            ):
-                bm25_scores[chunk_id] = score
-                bm25_rank[chunk_id] = rank
+        if self._is_postgres_session():
+            if strategy in {"bm25", "hybrid", "hybrid_contextual", "hybrid_contextual_rerank"}:
+                pg_fts = self._postgres_fts_search(
+                    user_id=user_id,
+                    query=rewritten,
+                    document_ids=document_ids,
+                    limit=self.settings.bm25_candidates,
+                )
+                for rank, (chunk_id, score) in enumerate(pg_fts, start=1):
+                    bm25_scores[chunk_id] = score
+                    bm25_rank[chunk_id] = rank
 
-        if strategy in {"vector", "hybrid", "hybrid_contextual", "hybrid_contextual_rerank"}:
-            vector_ranked = self._vector_search(rewritten, chunks, use_contextual=use_contextual)
-            for rank, (chunk_id, score) in enumerate(
-                vector_ranked[: self.settings.vector_candidates], start=1
-            ):
-                vector_scores[chunk_id] = score
-                vector_rank[chunk_id] = rank
+            if strategy in {"vector", "hybrid", "hybrid_contextual", "hybrid_contextual_rerank"}:
+                pg_vec = self._postgres_pgvector_search(
+                    user_id=user_id,
+                    query=rewritten,
+                    document_ids=document_ids,
+                    limit=self.settings.vector_candidates,
+                )
+                for rank, (chunk_id, score) in enumerate(pg_vec, start=1):
+                    vector_scores[chunk_id] = score
+                    vector_rank[chunk_id] = rank
 
-        chunk_map = {c.id: c for c in chunks}
+            candidate_ids = list(set(bm25_rank.keys()) | set(vector_rank.keys()))
+            if not candidate_ids:
+                elapsed = round((time.perf_counter() - start) * 1000, 2)
+                return RetrievalSearchResponse(
+                    query=query,
+                    rewritten_query=rewritten,
+                    strategy=strategy,
+                    latency_ms=elapsed,
+                    passages=[],
+                )
+            loaded = (
+                self.db.query(DocumentChunk)
+                .filter(DocumentChunk.id.in_(candidate_ids))
+                .all()
+            )
+            chunk_map = {str(c.id): c for c in loaded}
+        else:
+            chunks = self.doc_repo.list_chunks_for_user(user_id=user_id, document_ids=document_ids)
+            if not chunks:
+                elapsed = round((time.perf_counter() - start) * 1000, 2)
+                return RetrievalSearchResponse(
+                    query=query,
+                    rewritten_query=rewritten,
+                    strategy=strategy,
+                    latency_ms=elapsed,
+                    passages=[],
+                )
+            chunk_map = {c.id: c for c in chunks}
+
+            if strategy in {"bm25", "hybrid", "hybrid_contextual", "hybrid_contextual_rerank"}:
+                bm25_ranked = self._bm25_search(rewritten, chunks, use_contextual=use_contextual)
+                for rank, (chunk_id, score) in enumerate(
+                    bm25_ranked[: self.settings.bm25_candidates], start=1
+                ):
+                    bm25_scores[chunk_id] = score
+                    bm25_rank[chunk_id] = rank
+
+            if strategy in {"vector", "hybrid", "hybrid_contextual", "hybrid_contextual_rerank"}:
+                vector_ranked = self._vector_search(rewritten, chunks, use_contextual=use_contextual)
+                for rank, (chunk_id, score) in enumerate(
+                    vector_ranked[: self.settings.vector_candidates], start=1
+                ):
+                    vector_scores[chunk_id] = score
+                    vector_rank[chunk_id] = rank
+
+        doc_titles = self._load_doc_titles(
+            user_id, {str(c.document_id) for c in chunk_map.values()}
+        )
+
         fused: List[Tuple[float, str]] = []
-
         if strategy == "bm25":
             for cid, score in bm25_scores.items():
-                if score > 0:
+                if score > 0 and cid in chunk_map:
                     fused.append((score, cid))
         elif strategy == "vector":
             for cid, score in vector_scores.items():
-                fused.append((score, cid))
+                if cid in chunk_map:
+                    fused.append((score, cid))
         else:
             candidate_ids = set(bm25_rank.keys()) | set(vector_rank.keys())
             for cid in candidate_ids:
+                if cid not in chunk_map:
+                    continue
                 rrf = 0.0
                 if cid in bm25_rank and bm25_scores.get(cid, 0.0) > 0:
                     rrf += 1.0 / (RRF_K + bm25_rank[cid])
@@ -125,9 +174,9 @@ class RetrievalService:
             c = chunk_map[cid]
             passages.append(
                 RetrievedPassage(
-                    chunk_id=c.id,
-                    document_id=c.document_id,
-                    document_title=doc_titles.get(c.document_id, "Untitled document"),
+                    chunk_id=str(c.id),
+                    document_id=str(c.document_id),
+                    document_title=doc_titles.get(str(c.document_id), "Untitled document"),
                     page_number=c.page_number,
                     section=c.section,
                     content=c.content,
@@ -165,6 +214,85 @@ class RetrievalService:
             latency_ms=elapsed,
             passages=passages,
         )
+
+    def _postgres_pgvector_search(
+        self,
+        user_id: str,
+        query: str,
+        document_ids: Optional[List[str]],
+        limit: int,
+    ) -> List[Tuple[str, float]]:
+        """Native pgvector HNSW cosine similarity query inside Supabase Postgres."""
+        query_vec = self.embedding_service.embed_text(query)
+        vec_literal = "[" + ",".join(f"{v:.6f}" for v in query_vec) + "]"
+
+        if document_ids:
+            sql = text(
+                """
+                SELECT id::text, 1 - (embedding <=> CAST(:qvec AS extensions.vector)) AS score
+                FROM public.document_chunks
+                WHERE user_id = CAST(:uid AS uuid)
+                  AND document_id = ANY(CAST(:doc_ids AS uuid[]))
+                  AND embedding IS NOT NULL
+                ORDER BY embedding <=> CAST(:qvec AS extensions.vector)
+                LIMIT :lim
+                """
+            )
+            rows = self.db.execute(
+                sql, {"qvec": vec_literal, "uid": user_id, "doc_ids": document_ids, "lim": limit}
+            ).fetchall()
+        else:
+            sql = text(
+                """
+                SELECT id::text, 1 - (embedding <=> CAST(:qvec AS extensions.vector)) AS score
+                FROM public.document_chunks
+                WHERE user_id = CAST(:uid AS uuid)
+                  AND embedding IS NOT NULL
+                ORDER BY embedding <=> CAST(:qvec AS extensions.vector)
+                LIMIT :lim
+                """
+            )
+            rows = self.db.execute(sql, {"qvec": vec_literal, "uid": user_id, "lim": limit}).fetchall()
+
+        return [(str(r[0]), float(r[1])) for r in rows]
+
+    def _postgres_fts_search(
+        self,
+        user_id: str,
+        query: str,
+        document_ids: Optional[List[str]],
+        limit: int,
+    ) -> List[Tuple[str, float]]:
+        """Native PostgreSQL GIN Full-Text Search over `document_chunks.fts`."""
+        if document_ids:
+            sql = text(
+                """
+                SELECT id::text, ts_rank_cd(fts, websearch_to_tsquery('english', :q)) AS score
+                FROM public.document_chunks
+                WHERE user_id = CAST(:uid AS uuid)
+                  AND document_id = ANY(CAST(:doc_ids AS uuid[]))
+                  AND fts @@ websearch_to_tsquery('english', :q)
+                ORDER BY score DESC
+                LIMIT :lim
+                """
+            )
+            rows = self.db.execute(
+                sql, {"q": query, "uid": user_id, "doc_ids": document_ids, "lim": limit}
+            ).fetchall()
+        else:
+            sql = text(
+                """
+                SELECT id::text, ts_rank_cd(fts, websearch_to_tsquery('english', :q)) AS score
+                FROM public.document_chunks
+                WHERE user_id = CAST(:uid AS uuid)
+                  AND fts @@ websearch_to_tsquery('english', :q)
+                ORDER BY score DESC
+                LIMIT :lim
+                """
+            )
+            rows = self.db.execute(sql, {"q": query, "uid": user_id, "lim": limit}).fetchall()
+
+        return [(str(r[0]), float(r[1])) for r in rows]
 
     def _bm25_search(
         self, query: str, chunks: List[DocumentChunk], use_contextual: bool
@@ -207,4 +335,4 @@ class RetrievalService:
             .filter(Document.user_id == user_id, Document.id.in_(list(doc_ids)))
             .all()
         )
-        return {row[0]: row[1] for row in docs}
+        return {str(row[0]): row[1] for row in docs}

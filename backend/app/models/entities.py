@@ -10,11 +10,43 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    TypeDecorator,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db import Base
+
+
+class VectorOrJSON(TypeDecorator):
+    """
+    Stores embeddings as native pgvector `vector(dim)` on PostgreSQL/Supabase
+    and falls back to JSON arrays on SQLite for local dev and unit tests.
+    """
+
+    impl = JSON
+    cache_ok = True
+
+    def __init__(self, dim: int = 768):
+        super().__init__()
+        self.dim = dim
+
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            from pgvector.sqlalchemy import Vector
+
+            return dialect.type_descriptor(Vector(self.dim))
+        return dialect.type_descriptor(JSON())
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        return [float(v) for v in value]
+
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return [float(v) for v in value]
 
 
 def _uuid_str() -> str:
@@ -67,7 +99,7 @@ class Message(Base):
     conversation_id: Mapped[str] = mapped_column(
         String(64), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    role: Mapped[str] = mapped_column(String(24), nullable=False)  # user | assistant | system
+    role: Mapped[str] = mapped_column(String(24), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     citations: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
     metadata_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict, nullable=False)
@@ -86,7 +118,7 @@ class Document(Base):
     )
     title: Mapped[str] = mapped_column(String(500), nullable=False)
     author: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
-    source_type: Mapped[str] = mapped_column(String(16), nullable=False)  # pdf | txt | md | url
+    source_type: Mapped[str] = mapped_column(String(16), nullable=False)
     source_url: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     filename: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     storage_path: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -139,7 +171,7 @@ class DocumentChunk(Base):
     section: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     token_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    embedding: Mapped[Optional[list[float]]] = mapped_column(JSON, nullable=True)
+    embedding: Mapped[Optional[list[float]]] = mapped_column(VectorOrJSON(768), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
 
     document: Mapped["Document"] = relationship(back_populates="chunks")
@@ -166,7 +198,7 @@ class GraphNode(Base):
     confidence: Mapped[float] = mapped_column(Float, default=0.9, nullable=False)
     position_x: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
     position_y: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-    embedding: Mapped[Optional[list[float]]] = mapped_column(JSON, nullable=True)
+    embedding: Mapped[Optional[list[float]]] = mapped_column(VectorOrJSON(768), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False
@@ -243,7 +275,7 @@ class Memory(Base):
     )
     memory_type: Mapped[str] = mapped_column(String(32), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
-    embedding: Mapped[Optional[list[float]]] = mapped_column(JSON, nullable=True)
+    embedding: Mapped[Optional[list[float]]] = mapped_column(VectorOrJSON(768), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=_utcnow, onupdate=_utcnow, nullable=False

@@ -13,6 +13,7 @@ os.environ["SUPABASE_DB_URL"] = f"sqlite:///{Path(_tmp_dir) / 'test.db'}"
 os.environ["LOCAL_STORAGE_DIR"] = str(Path(_tmp_dir) / "storage")
 os.environ["ALLOW_DEV_AUTH"] = "true"
 os.environ["GEMINI_API_KEY"] = ""
+os.environ["LANGSMITH_TRACING"] = "false"
 
 from app.db import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402

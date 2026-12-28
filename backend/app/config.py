@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 from typing import List
@@ -22,16 +23,17 @@ class Settings(BaseSettings):
     supabase_publishable_key: str = Field(default="", alias="SUPABASE_PUBLISHABLE_KEY")
     supabase_secret_key: str = Field(default="", alias="SUPABASE_SECRET_KEY")
     supabase_jwt_secret: str = Field(default="", alias="SUPABASE_JWT_SECRET")
+    supabase_jwks_url: str = Field(default="", alias="SUPABASE_JWKS_URL")
     supabase_db_url: str = Field(default="sqlite:///./mnemos_dev.db", alias="SUPABASE_DB_URL")
     supabase_storage_bucket: str = Field(default="mnemos-documents", alias="SUPABASE_STORAGE_BUCKET")
 
-    # Gemini
+    # Gemini (supports both AI Studio AIza... and Vertex Express AQ... keys)
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-2.5-flash", alias="GEMINI_MODEL")
     gemini_embedding_model: str = Field(default="gemini-embedding-001", alias="GEMINI_EMBEDDING_MODEL")
     embedding_dimension: int = Field(default=768, alias="EMBEDDING_DIMENSION")
 
-    # Observability
+    # Observability (LangSmith)
     langsmith_api_key: str = Field(default="", alias="LANGSMITH_API_KEY")
     langsmith_project: str = Field(default="mnemos", alias="LANGSMITH_PROJECT")
     langsmith_tracing: bool = Field(default=False, alias="LANGSMITH_TRACING")
@@ -61,7 +63,19 @@ class Settings(BaseSettings):
 
     @property
     def is_postgres(self) -> bool:
-        return self.supabase_db_url.startswith("postgresql")
+        return self.supabase_db_url.startswith("postgresql") or self.supabase_db_url.startswith("postgres://")
+
+    @property
+    def is_vertex_express_key(self) -> bool:
+        return self.gemini_api_key.startswith("AQ.")
+
+    @property
+    def resolved_jwks_url(self) -> str:
+        if self.supabase_jwks_url:
+            return self.supabase_jwks_url
+        if self.supabase_url:
+            return f"{self.supabase_url.rstrip('/')}/auth/v1/.well-known/jwks.json"
+        return ""
 
     @property
     def storage_path(self) -> Path:
@@ -69,7 +83,19 @@ class Settings(BaseSettings):
         path.mkdir(parents=True, exist_ok=True)
         return path
 
+    def configure_tracing_env(self) -> None:
+        """Export LangSmith environment variables so LangChain and LangGraph trace automatically."""
+        if self.langsmith_tracing and self.langsmith_api_key:
+            os.environ["LANGSMITH_TRACING"] = "true"
+            os.environ["LANGCHAIN_TRACING_V2"] = "true"
+            os.environ["LANGSMITH_API_KEY"] = self.langsmith_api_key
+            os.environ["LANGCHAIN_API_KEY"] = self.langsmith_api_key
+            os.environ["LANGSMITH_PROJECT"] = self.langsmith_project
+            os.environ["LANGCHAIN_PROJECT"] = self.langsmith_project
+
 
 @lru_cache(maxsize=1)
 def get_settings() -> Settings:
-    return Settings()
+    settings = Settings()
+    settings.configure_tracing_env()
+    return settings

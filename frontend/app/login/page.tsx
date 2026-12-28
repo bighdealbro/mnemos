@@ -132,6 +132,21 @@ export default function LoginPage() {
                 {mode === "signin" ? "Create an account" : "Sign in"}
               </button>
             </div>
+            {process.env.NEXT_PUBLIC_ALLOW_DEV_AUTH === "true" && (
+              <div className="text-center pt-1">
+                <button
+                  type="button"
+                  className="text-[11px] text-[#737373] hover:text-[#171717] underline"
+                  onClick={() =>
+                    signInDev(email || "scholar@mnemos.local", displayName || "Scholar").catch(
+                      (err) => setError(err.message)
+                    )
+                  }
+                >
+                  Or continue with local dev session
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div className="rounded-md border border-[#e5e5e5] bg-[#fafafa] p-3 text-[11px] leading-relaxed text-[#737373]">

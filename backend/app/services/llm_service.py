@@ -25,24 +25,82 @@ Follow these strict epistemic rules:
 
 class LLMService:
     """
-    Abstraction layer over Google Gemini API for generation, query rewriting,
-    contextual chunk headers, reranking, summarization, and structured graph extraction.
-    Includes a deterministic offline fallback when GEMINI_API_KEY is unset.
+    LangChain + Google Gemini abstraction layer with automatic LangSmith tracing.
+    Supports both AI Studio (`AIza...`) keys via `ChatGoogleGenerativeAI` and
+    Vertex Express (`AQ....`) keys via `google-genai`, with a deterministic
+    offline fallback when no live model is reachable.
     """
 
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
-        self._client = None
+        self.settings.configure_tracing_env()
+        self._lc_model = None
+        self._genai_client = None
 
-    def _get_client(self):
-        if self._client is None and self.settings.gemini_api_key:
+    def _get_langchain_model(self):
+        if self._lc_model is None and self.settings.gemini_api_key and not self.settings.is_vertex_express_key:
+            try:
+                from langchain_google_genai import ChatGoogleGenerativeAI
+
+                self._lc_model = ChatGoogleGenerativeAI(
+                    model=self.settings.gemini_model,
+                    google_api_key=self.settings.gemini_api_key,
+                    temperature=0.2,
+                )
+            except Exception:
+                self._lc_model = None
+        return self._lc_model
+
+    def _get_genai_client(self):
+        if self._genai_client is None and self.settings.gemini_api_key:
             try:
                 from google import genai
 
-                self._client = genai.Client(api_key=self.settings.gemini_api_key)
+                if self.settings.is_vertex_express_key:
+                    self._genai_client = genai.Client(
+                        vertexai=True, api_key=self.settings.gemini_api_key
+                    )
+                else:
+                    self._genai_client = genai.Client(api_key=self.settings.gemini_api_key)
             except Exception:
-                self._client = None
-        return self._client
+                self._genai_client = None
+        return self._genai_client
+
+    def _invoke_text(self, prompt: str, system: Optional[str] = None) -> Optional[str]:
+        lc = self._get_langchain_model()
+        if lc is not None:
+            try:
+                from langchain_core.messages import HumanMessage, SystemMessage
+
+                msgs = []
+                if system:
+                    msgs.append(SystemMessage(content=system))
+                msgs.append(HumanMessage(content=prompt))
+                resp = lc.invoke(msgs)
+                content = getattr(resp, "content", "")
+                if isinstance(content, str) and content.strip():
+                    return content.strip()
+            except Exception:
+                pass
+
+        client = self._get_genai_client()
+        if client is not None:
+            try:
+                cfg = {"temperature": 0.2}
+                if system:
+                    cfg["system_instruction"] = system
+                resp = client.models.generate_content(
+                    model=self.settings.gemini_model,
+                    contents=prompt,
+                    config=cfg,
+                )
+                text = (resp.text or "").strip()
+                if text:
+                    return text
+            except Exception:
+                pass
+
+        return None
 
     def rewrite_query(
         self,
@@ -55,31 +113,21 @@ class LLMService:
         if not recent_messages and not summary:
             return cleaned
 
-        client = self._get_client()
-        if client is not None:
-            history_str = "\n".join(
-                f"{m['role']}: {m['content'][:300]}" for m in (recent_messages or [])[-4:]
-            )
-            prompt = (
-                "Rewrite the user's latest question into a concise standalone search query "
-                "using the conversation context if it contains follow-up pronouns (e.g. 'that', 'it', 'they'). "
-                "Return ONLY the rewritten query text.\n\n"
-                f"Conversation summary: {summary[:400]}\n"
-                f"Recent messages:\n{history_str}\n\n"
-                f"Latest question: {cleaned}"
-            )
-            try:
-                resp = client.models.generate_content(
-                    model=self.settings.gemini_model,
-                    contents=prompt,
-                )
-                text = (resp.text or "").strip().strip('"')
-                if text:
-                    return text
-            except Exception:
-                pass
+        history_str = "\n".join(
+            f"{m['role']}: {m['content'][:300]}" for m in (recent_messages or [])[-4:]
+        )
+        prompt = (
+            "Rewrite the user's latest question into a concise standalone search query "
+            "using the conversation context if it contains follow-up pronouns (e.g. 'that', 'it', 'they'). "
+            "Return ONLY the rewritten query text.\n\n"
+            f"Conversation summary: {summary[:400]}\n"
+            f"Recent messages:\n{history_str}\n\n"
+            f"Latest question: {cleaned}"
+        )
+        rewritten = self._invoke_text(prompt)
+        if rewritten:
+            return rewritten.strip('"')
 
-        # Deterministic fallback for follow-up questions with pronouns
         pronouns = {"it", "that", "this", "they", "them", "those", "he", "she", "former", "latter"}
         q_words = set(re.findall(r"[a-zA-Z]+", cleaned.lower()))
         if (q_words & pronouns) and recent_messages:
@@ -97,10 +145,6 @@ class LLMService:
         section: Optional[str],
         chunk_text: str,
     ) -> str:
-        """
-        Prepend contextual metadata identifying the document, author, and section
-        so pronouns and implicit concepts remain retrievable.
-        """
         meta_parts = [f"Document: {title}"]
         if author:
             meta_parts.append(f"Author: {author}")
@@ -108,32 +152,21 @@ class LLMService:
             meta_parts.append(f"Section: {section}")
         header = " | ".join(meta_parts)
 
-        # Keep contextual prefix fast and accurate; enrich via Gemini only if configured and short
-        client = self._get_client()
-        if client is not None and len(chunk_text) > 120:
-            try:
-                prompt = (
-                    f"In one concise sentence (under 25 words), situate this passage within "
-                    f"'{title}'{f' by {author}' if author else ''}"
-                    f"{f' (section: {section})' if section else ''}. "
-                    f"Clarify key entities or concepts mentioned.\n\nPassage:\n{chunk_text[:900]}"
-                )
-                resp = client.models.generate_content(
-                    model=self.settings.gemini_model,
-                    contents=prompt,
-                )
-                note = (resp.text or "").strip().replace("\n", " ")
-                if note:
-                    return f"[{header}] {note}\n\n{chunk_text}"
-            except Exception:
-                pass
+        if self.settings.gemini_api_key and len(chunk_text) > 120:
+            note = self._invoke_text(
+                f"In one concise sentence (under 25 words), situate this passage within "
+                f"'{title}'{f' by {author}' if author else ''}"
+                f"{f' (section: {section})' if section else ''}. "
+                f"Clarify key entities or concepts mentioned.\n\nPassage:\n{chunk_text[:900]}"
+            )
+            if note:
+                return f"[{header}] {note.replace(chr(10), ' ')}\n\n{chunk_text}"
 
         return f"[{header}]\n{chunk_text}"
 
     def rerank_passages(
         self, query: str, passages: List[RetrievedPassage], top_k: int
     ) -> List[RetrievedPassage]:
-        """Rerank fused candidates using Gemini or lexical+exact phrase boost fallback."""
         if len(passages) <= 1:
             return passages[:top_k]
 
@@ -163,7 +196,7 @@ class LLMService:
         graph_context: List[str],
         preferences: dict[str, Any] | None = None,
     ) -> Generator[str, None, None]:
-        """Stream a source-grounded response with citations and epistemic discipline."""
+        """Stream a source-grounded response via LangChain -> google-genai -> offline fallback."""
         prompt = self._build_rag_prompt(
             query=query,
             passages=passages,
@@ -174,7 +207,29 @@ class LLMService:
             preferences=preferences or {},
         )
 
-        client = self._get_client()
+        # 1. LangChain ChatGoogleGenerativeAI streaming (with automatic LangSmith trace)
+        lc = self._get_langchain_model()
+        if lc is not None:
+            try:
+                from langchain_core.messages import HumanMessage, SystemMessage
+
+                msgs = [
+                    SystemMessage(content=SYSTEM_INSTRUCTIONS),
+                    HumanMessage(content=prompt),
+                ]
+                emitted = False
+                for chunk in lc.stream(msgs):
+                    text = getattr(chunk, "content", "")
+                    if isinstance(text, str) and text:
+                        emitted = True
+                        yield text
+                if emitted:
+                    return
+            except Exception:
+                pass
+
+        # 2. google-genai direct streaming (covers Vertex Express AQ. keys)
+        client = self._get_genai_client()
         if client is not None:
             try:
                 stream = client.models.generate_content_stream(
@@ -193,14 +248,13 @@ class LLMService:
             except Exception:
                 pass
 
-        # Deterministic grounded synthesis fallback when Gemini key is absent
+        # 3. Deterministic grounded fallback
         fallback_text = self._deterministic_grounded_answer(
             query=query,
             passages=passages,
             memories=memories,
             graph_context=graph_context,
         )
-        # Emit in natural word-group chunks to exercise SSE streaming cleanly
         words = fallback_text.split(" ")
         batch_size = 12
         for i in range(0, len(words), batch_size):
@@ -217,45 +271,53 @@ class LLMService:
         mode: str = "document",
         doc_title: Optional[str] = None,
     ) -> GraphExtractionOutput:
-        """
-        Extract durable concepts, discoveries, questions, and typed relationships
-        validated strictly via Pydantic.
-        """
-        client = self._get_client()
+        existing_node_summary = [
+            {"label": n["label"], "type": n["node_type"]} for n in existing_nodes[:40]
+        ]
+        existing_edge_summary = [
+            {
+                "source": e["source_label"],
+                "target": e["target_label"],
+                "type": e["relationship_type"],
+            }
+            for e in existing_edges[:30]
+        ]
+        prompt = (
+            "Extract high-value, durable knowledge graph nodes and relationships from the content below.\n"
+            f"Mode: {mode}\n"
+            f"Document title (if any): {doc_title or 'N/A'}\n"
+            "Allowed node types: concept, discovery, question.\n"
+            "Allowed edge types: RELATED_TO, SUPPORTS, CONTRADICTS, EXTENDS, SYNTHESIZES, RAISES_QUESTION, DERIVED_FROM.\n"
+            "Avoid duplicating existing nodes; reuse exact existing labels when referencing an existing concept.\n"
+            "Return valid JSON strictly matching: "
+            '{"new_nodes": [{"label": str, "type": str, "description": str, "confidence": float}], '
+            '"new_edges": [{"source": str, "target": str, "type": str, "explanation": str, "confidence": float}]}.\n\n'
+            f"Existing nodes: {json.dumps(existing_node_summary)}\n"
+            f"Existing edges: {json.dumps(existing_edge_summary)}\n\n"
+            f"Content:\n{sanitize_untrusted_passage(source_text)[:6000]}"
+        )
+
+        # 1. Try LangChain structured output with Pydantic
+        lc = self._get_langchain_model()
+        if lc is not None:
+            try:
+                structured = lc.with_structured_output(GraphExtractionOutput)
+                result = structured.invoke(prompt)
+                if isinstance(result, GraphExtractionOutput):
+                    return result
+            except Exception:
+                pass
+
+        # 2. Try google-genai JSON mode
+        client = self._get_genai_client()
         if client is not None:
-            existing_node_summary = [
-                {"label": n["label"], "type": n["node_type"]} for n in existing_nodes[:40]
-            ]
-            existing_edge_summary = [
-                {
-                    "source": e["source_label"],
-                    "target": e["target_label"],
-                    "type": e["relationship_type"],
-                }
-                for e in existing_edges[:30]
-            ]
-            prompt = (
-                "Extract high-value, durable knowledge graph nodes and relationships from the content below.\n"
-                f"Mode: {mode}\n"
-                f"Document title (if any): {doc_title or 'N/A'}\n"
-                "Allowed node types: concept, discovery, question.\n"
-                "Allowed edge types: RELATED_TO, SUPPORTS, CONTRADICTS, EXTENDS, SYNTHESIZES, RAISES_QUESTION, DERIVED_FROM.\n"
-                "Avoid duplicating existing nodes; reuse exact existing labels when referencing an existing concept.\n"
-                "Return valid JSON strictly matching: "
-                '{"new_nodes": [{"label": str, "type": str, "description": str, "confidence": float}], '
-                '"new_edges": [{"source": str, "target": str, "type": str, "explanation": str, "confidence": float}]}.\n\n'
-                f"Existing nodes: {json.dumps(existing_node_summary)}\n"
-                f"Existing edges: {json.dumps(existing_edge_summary)}\n\n"
-                f"Content:\n{sanitize_untrusted_passage(source_text)[:6000]}"
-            )
             try:
                 resp = client.models.generate_content(
                     model=self.settings.gemini_model,
                     contents=prompt,
                     config={"response_mime_type": "application/json", "temperature": 0.1},
                 )
-                raw_json = (resp.text or "").strip()
-                parsed = json.loads(raw_json)
+                parsed = json.loads((resp.text or "").strip())
                 return GraphExtractionOutput.model_validate(parsed)
             except Exception:
                 pass
@@ -273,27 +335,18 @@ class LLMService:
         if not messages:
             return previous_summary
 
-        client = self._get_client()
-        if client is not None:
-            transcript = "\n".join(
-                f"{m['role']}: {m['content'][:500]}" for m in messages[-10:]
-            )
-            prompt = (
-                "Update the concise conversation summary (3-5 sentences) capturing the core topics, "
-                "conclusions, source comparisons, and open questions.\n\n"
-                f"Previous summary: {previous_summary}\n\n"
-                f"Recent transcript:\n{transcript}"
-            )
-            try:
-                resp = client.models.generate_content(
-                    model=self.settings.gemini_model,
-                    contents=prompt,
-                )
-                text = (resp.text or "").strip()
-                if text:
-                    return text
-            except Exception:
-                pass
+        transcript = "\n".join(
+            f"{m['role']}: {m['content'][:500]}" for m in messages[-10:]
+        )
+        prompt = (
+            "Update the concise conversation summary (3-5 sentences) capturing the core topics, "
+            "conclusions, source comparisons, and open questions.\n\n"
+            f"Previous summary: {previous_summary}\n\n"
+            f"Recent transcript:\n{transcript}"
+        )
+        summary = self._invoke_text(prompt)
+        if summary:
+            return summary
 
         user_qs = [m["content"].strip()[:120] for m in messages if m["role"] == "user"][-3:]
         topics = ", ".join(user_qs)
@@ -302,29 +355,24 @@ class LLMService:
     def extract_memories(
         self, messages: List[dict[str, str]], existing_memories: List[str]
     ) -> List[dict[str, str]]:
-        """Extract only durable, useful memories (preferences, recurring interests, insights, questions)."""
         if not messages:
             return []
 
-        client = self._get_client()
-        if client is not None:
-            transcript = "\n".join(f"{m['role']}: {m['content'][:500]}" for m in messages[-6:])
-            prompt = (
-                "Identify at most 2 durable memories worth keeping from this exchange. "
-                "Only store: recurring intellectual interests, preferred explanation style, "
-                "important conclusions, or unresolved questions. "
-                "Do NOT store trivial questions or unverified claims. "
-                'Return JSON array: [{"memory_type": "preference|insight|question|interest", "content": "..."}].\n\n'
-                f"Existing memories: {json.dumps(existing_memories[:15])}\n\n"
-                f"Transcript:\n{transcript}"
-            )
+        transcript = "\n".join(f"{m['role']}: {m['content'][:500]}" for m in messages[-6:])
+        prompt = (
+            "Identify at most 2 durable memories worth keeping from this exchange. "
+            "Only store: recurring intellectual interests, preferred explanation style, "
+            "important conclusions, or unresolved questions. "
+            "Do NOT store trivial questions or unverified claims. "
+            'Return ONLY a JSON array: [{"memory_type": "preference|insight|question|interest", "content": "..."}].\n\n'
+            f"Existing memories: {json.dumps(existing_memories[:15])}\n\n"
+            f"Transcript:\n{transcript}"
+        )
+        raw = self._invoke_text(prompt)
+        if raw:
             try:
-                resp = client.models.generate_content(
-                    model=self.settings.gemini_model,
-                    contents=prompt,
-                    config={"response_mime_type": "application/json", "temperature": 0.1},
-                )
-                data = json.loads((resp.text or "[]").strip())
+                match = re.search(r"\[.*\]", raw, flags=re.DOTALL)
+                data = json.loads(match.group(0) if match else raw)
                 if isinstance(data, list):
                     valid_types = {"preference", "insight", "question", "interest"}
                     return [
@@ -337,7 +385,6 @@ class LLMService:
             except Exception:
                 pass
 
-        # Deterministic selective preference/question detection
         extracted: List[dict[str, str]] = []
         last_user = next((m["content"] for m in reversed(messages) if m["role"] == "user"), "")
         lower = last_user.lower()
@@ -443,32 +490,24 @@ class LLMService:
         mode: str,
         doc_title: Optional[str],
     ) -> GraphExtractionOutput:
-        """
-        Deterministic concept & edge extractor used when Gemini API key is unset.
-        Extracts frequent domain noun phrases / headings and links co-occurring concepts.
-        """
         cleaned = sanitize_untrusted_passage(source_text)
-        # Prefer capitalized multi-word terms and markdown headings
         candidates: List[str] = []
         for heading in re.findall(r"^#+\s+(.+)$", cleaned, flags=re.MULTILINE):
             term = heading.strip().strip(".:")
             if 3 <= len(term) <= 60:
                 candidates.append(term)
 
-        # Multi-word capitalized phrases (e.g., Cognitive Reframing, Dichotomy of Control)
         for match in re.findall(r"\b([A-Z][a-z]+(?:\s+(?:of|and|in|to)?\s*[A-Z]?[a-z]+){1,3})\b", cleaned):
             term = match.strip()
             if len(term) >= 5 and term.lower() not in {"the", "this", "that", "however", "therefore"}:
                 candidates.append(term)
 
-        # Fallback: frequent domain tokens
         if len(candidates) < 3:
             counts = Counter(tokenize_lexical(cleaned))
             for word, freq in counts.most_common(8):
                 if freq >= 2 and len(word) >= 5:
                     candidates.append(word.capitalize())
 
-        # Deduplicate preserving order
         unique_labels: List[str] = []
         seen_norm = set()
         for c in candidates:
@@ -512,7 +551,6 @@ class LLMService:
                 )
             )
 
-        # Link to existing concepts that appear in the new text
         lower_text = cleaned.lower()
         for existing in existing_nodes[:30]:
             ex_label = existing["label"]

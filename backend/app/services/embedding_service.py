@@ -10,24 +10,47 @@ from app.utils.vectors import normalize_vector
 
 class EmbeddingService:
     """
-    Wraps Gemini Embeddings API with a deterministic lexical+character n-gram
-    hashed projection fallback for offline development and reproducible tests.
+    Wraps LangChain GoogleGenerativeAIEmbeddings / google-genai Embeddings API
+    (supporting both AI Studio `AIza...` and Vertex Express `AQ....` keys)
+    with a deterministic lexical + character n-gram projection fallback for
+    offline development and reproducible tests.
     """
 
     def __init__(self, settings: Settings | None = None):
         self.settings = settings or get_settings()
         self.dim = self.settings.embedding_dimension
-        self._client = None
+        self._lc_embeddings = None
+        self._genai_client = None
 
-    def _get_client(self):
-        if self._client is None and self.settings.gemini_api_key:
+    def _get_langchain_embeddings(self):
+        if self._lc_embeddings is None and self.settings.gemini_api_key and not self.settings.is_vertex_express_key:
+            try:
+                from langchain_google_genai import GoogleGenerativeAIEmbeddings
+
+                self._lc_embeddings = GoogleGenerativeAIEmbeddings(
+                    model=f"models/{self.settings.gemini_embedding_model}"
+                    if not self.settings.gemini_embedding_model.startswith("models/")
+                    else self.settings.gemini_embedding_model,
+                    google_api_key=self.settings.gemini_api_key,
+                )
+            except Exception:
+                self._lc_embeddings = None
+        return self._lc_embeddings
+
+    def _get_genai_client(self):
+        if self._genai_client is None and self.settings.gemini_api_key:
             try:
                 from google import genai
 
-                self._client = genai.Client(api_key=self.settings.gemini_api_key)
+                if self.settings.is_vertex_express_key:
+                    self._genai_client = genai.Client(
+                        vertexai=True, api_key=self.settings.gemini_api_key
+                    )
+                else:
+                    self._genai_client = genai.Client(api_key=self.settings.gemini_api_key)
             except Exception:
-                self._client = None
-        return self._client
+                self._genai_client = None
+        return self._genai_client
 
     def embed_text(self, text: str) -> List[float]:
         return self.embed_texts([text])[0]
@@ -36,27 +59,42 @@ class EmbeddingService:
         if not texts:
             return []
 
-        client = self._get_client()
-        if client is not None:
+        # 1. Try LangChain GoogleGenerativeAIEmbeddings (traced cleanly with LangSmith)
+        lc = self._get_langchain_embeddings()
+        if lc is not None:
             try:
-                response = client.models.embed_content(
-                    model=self.settings.gemini_embedding_model,
-                    contents=texts,
-                    config={"output_dimensionality": self.dim},
-                )
-                embeddings = getattr(response, "embeddings", None)
-                if embeddings:
-                    return [normalize_vector(list(e.values)) for e in embeddings]
+                vecs = lc.embed_documents(texts, output_dimensionality=self.dim)
+                if vecs and len(vecs) == len(texts):
+                    return [normalize_vector(list(v)) for v in vecs]
             except Exception:
                 pass
 
+        # 2. Try google-genai SDK directly (handles Vertex Express & AI Studio keys)
+        client = self._get_genai_client()
+        if client is not None:
+            model_candidates = [self.settings.gemini_embedding_model]
+            if self.settings.is_vertex_express_key and "text-embedding-004" not in model_candidates:
+                model_candidates.append("text-embedding-004")
+            for model_name in model_candidates:
+                try:
+                    response = client.models.embed_content(
+                        model=model_name,
+                        contents=texts,
+                        config={"output_dimensionality": self.dim},
+                    )
+                    embeddings = getattr(response, "embeddings", None)
+                    if embeddings:
+                        return [normalize_vector(list(e.values)) for e in embeddings]
+                except Exception:
+                    continue
+
+        # 3. Deterministic offline semantic fallback
         return [self._local_semantic_embedding(t) for t in texts]
 
     def _local_semantic_embedding(self, text: str) -> List[float]:
         """
         Deterministic bag-of-stems + character trigram feature hashing vector.
-        Preserves strong similarity for paraphrased stems (e.g. refram-ing / re-fram-ed)
-        so semantic search and graph node deduplication work offline.
+        Preserves similarity for paraphrased stems so search and graph deduplication work offline.
         """
         vec = [0.0] * self.dim
         tokens = tokenize_lexical(text)
