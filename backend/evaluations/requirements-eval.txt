@@ -1,0 +1,6 @@
+# Optional evaluation & production database extras
+ragas>=0.2.0
+langchain-core>=0.3.0
+psycopg[binary]>=3.2.3
+pgvector>=0.3.6
+langsmith>=0.2.0
