@@ -1,0 +1,110 @@
+{
+  "corpus": [
+    {
+      "doc_key": "stoicism",
+      "title": "Stoic Principles and Practical Ethics",
+      "author": "Marcus Aurelius & Epictetus (Study Notes)",
+      "content": "# Dichotomy of Control\n\nEpictetus opens the Enchiridion by dividing all things into two classes: things up to us (our judgments, impulses, desires, and aversions) and things not up to us (reputation, wealth, health, and external events). Peace of mind, or ataraxia, arises when a person focuses effort exclusively on internal judgments rather than external outcomes.\n\n# Impressions and Assent\n\nMarcus Aurelius writes in Meditations that people are disturbed not by things themselves, but by the judgments they form about them. Between an initial impression (phantasia) and emotional reaction lies the rational faculty of assent. Exercising independent judgment prevents impulsive anger or despair.\n\n# Stoic Virtue and Duty\n\nUnlike hedonistic schools, Stoics argue that virtue alone is sufficient for flourishing (eudaimonia). External pleasure is classified as a preferred indifferent rather than an ultimate good."
+    },
+    {
+      "doc_key": "cbt",
+      "title": "Foundations of Cognitive Behavioral Therapy",
+      "author": "Aaron Beck & Albert Ellis (Summary)",
+      "content": "# Cognitive Reframing\n\nCognitive Behavioral Therapy (CBT) teaches patients to identify automatic negative thoughts and evaluate the evidence supporting or contradicting them. Cognitive reframing replaces distorted interpretations—such as catastrophizing or all-or-nothing thinking—with balanced appraisals.\n\n# Influence of Stoicism on CBT\n\nBoth Aaron Beck and Albert Ellis explicitly cited Epictetus as a philosophical precursor. Ellis popularized the ABC model (Activating event, Belief, Consequence), arguing that beliefs mediate emotional responses. However, CBT is primarily an empirically tested clinical intervention for depression and anxiety rather than a complete metaphysical philosophy of life.\n\n# Cognitive Dissonance and Rationalization\n\nWhen people hold conflicting beliefs or act against their stated values, they experience psychological tension known as cognitive dissonance. To reduce this discomfort without changing behavior, individuals often rationalize their actions or selectively seek confirming information."
+    },
+    {
+      "doc_key": "arendt",
+      "title": "Moral Responsibility and Institutional Compliance",
+      "author": "Notes on Hannah Arendt",
+      "content": "# The Banality of Evil\n\nIn Eichmann in Jerusalem, Hannah Arendt coined the phrase 'the banality of evil' to describe how ordinary bureaucrats can participate in horrific, immoral systems without monstrous personal hatred. She argued that this condition arises when individuals surrender independent judgment and treat administrative obedience as a substitute for moral thought.\n\n# Thoughtlessness vs Radical Evil\n\nArendt contrasted thoughtlessness—an inability to think from the standpoint of another person—with deliberate sadism. Some historians later disagreed with Arendt's portrait of Eichmann, arguing that archival records reveal stronger ideological commitment than mere bureaucratic careerism."
+    },
+    {
+      "doc_key": "locus",
+      "title": "Locus of Control and Agency",
+      "author": "Julian Rotter (Psychological Review Notes)",
+      "content": "# Internal vs External Locus of Control\n\nJulian Rotter introduced the concept of locus of control to measure the degree to which individuals believe they control outcomes affecting their lives. People with an internal locus of control attribute results to their own choices and effort, whereas those with an external locus attribute results to luck, fate, or powerful others.\n\n# Limits of Pure Internal Control\n\nModern researchers caution that an extreme internal locus of control can create undue self-blame when structural barriers or systemic constraints limit agency. Balanced agency combines realistic appraisal of external constraints with disciplined control over one's responses."
+    }
+  ],
+  "questions": [
+    {
+      "id": "q1",
+      "category": "direct_factual",
+      "question": "What is cognitive dissonance?",
+      "expected_key_facts": ["conflicting beliefs", "psychological tension", "rationalize"],
+      "relevant_doc_keys": ["cbt"],
+      "should_abstain": false
+    },
+    {
+      "id": "q2",
+      "category": "exact_retrieval",
+      "question": "What did Hannah Arendt mean by the banality of evil?",
+      "expected_key_facts": ["ordinary bureaucrats", "surrender independent judgment", "obedience", "thoughtlessness"],
+      "relevant_doc_keys": ["arendt"],
+      "should_abstain": false
+    },
+    {
+      "id": "q3",
+      "category": "conceptual",
+      "question": "How can ordinary people participate in immoral systems without viewing themselves as monsters?",
+      "expected_key_facts": ["independent judgment", "administrative obedience", "thoughtlessness"],
+      "relevant_doc_keys": ["arendt"],
+      "should_abstain": false
+    },
+    {
+      "id": "q4",
+      "category": "cross_document",
+      "question": "How does the Stoic dichotomy of control relate to cognitive reframing in CBT?",
+      "expected_key_facts": ["Epictetus", "judgments", "CBT", "clinical intervention", "philosophy"],
+      "relevant_doc_keys": ["stoicism", "cbt"],
+      "should_abstain": false
+    },
+    {
+      "id": "q5",
+      "category": "synthesis",
+      "question": "What connects the Stoic dichotomy of control, CBT cognitive reframing, and Julian Rotter's locus of control?",
+      "expected_key_facts": ["internal", "external", "judgments", "responses", "agency"],
+      "relevant_doc_keys": ["stoicism", "cbt", "locus"],
+      "should_abstain": false
+    },
+    {
+      "id": "q6",
+      "category": "contradiction",
+      "question": "Where do later historians disagree with Hannah Arendt's portrait of Eichmann?",
+      "expected_key_facts": ["ideological commitment", "archival records", "bureaucratic careerism"],
+      "relevant_doc_keys": ["arendt"],
+      "should_abstain": false
+    },
+    {
+      "id": "q7",
+      "category": "direct_factual",
+      "question": "What is the ABC model popularized by Albert Ellis?",
+      "expected_key_facts": ["Activating event", "Belief", "Consequence"],
+      "relevant_doc_keys": ["cbt"],
+      "should_abstain": false
+    },
+    {
+      "id": "q8",
+      "category": "conceptual",
+      "question": "Why can an extreme internal locus of control become harmful?",
+      "expected_key_facts": ["self-blame", "structural barriers", "external constraints"],
+      "relevant_doc_keys": ["locus"],
+      "should_abstain": false
+    },
+    {
+      "id": "q9",
+      "category": "follow_up",
+      "question": "How does Marcus Aurelius describe the gap between an impression and an emotional reaction?",
+      "expected_key_facts": ["phantasia", "assent", "rational faculty", "judgments"],
+      "relevant_doc_keys": ["stoicism"],
+      "should_abstain": false
+    },
+    {
+      "id": "q10",
+      "category": "negative",
+      "question": "What do these uploaded documents say about quantum chromodynamics and string theory?",
+      "expected_key_facts": [],
+      "relevant_doc_keys": [],
+      "should_abstain": true
+    }
+  ]
+}
